@@ -66,7 +66,11 @@ If the sidebar is hidden, toggle it with `<leader>b`.
 
 ## Configuration
 
-Options are read from the plugin's `options` object:
+The plugin works with no configuration. By default it recaps with the session's
+current model and its selected variant, falling back to the session model and
+then to the model of the last assistant message.
+
+Options are optional and read from the plugin's `options` object:
 
 ```jsonc
 {
@@ -77,7 +81,8 @@ Options are read from the plugin's `options` object:
       "options": {
         "keybind": "<leader>v",
         "providerID": "opencode-go",
-        "modelID": "deepseek-v4.1-flash"
+        "modelID": "deepseek-v4.1-flash",
+        "variant": "high"
       }
     }
   ]
@@ -87,14 +92,14 @@ Options are read from the plugin's `options` object:
 | Option | Default | Description |
 | --- | --- | --- |
 | `keybind` | `<leader>v` | OpenCode keybind used to trigger a recap. |
-| `providerID` | session model | Provider ID for the recap model. Set with `modelID`. |
-| `modelID` | session model | Model ID for the recap model. Set with `providerID`. |
+| `providerID` | current model | Provider ID for a recap model override. Set with `modelID`. |
+| `modelID` | current model | Model ID for a recap model override. Set with `providerID`. |
+| `variant` | model default | Optional variant for the configured recap model. Omit to use the model default. |
 
 `providerID` and `modelID` must be set together or not at all; setting only one
-reports a configuration error in the sidebar.
-
-When no model is configured, the plugin uses the prompt's current model, falling
-back to the model of the last assistant message.
+reports a configuration error in the sidebar. `variant` requires a configured
+model. When no model is configured, the plugin uses the prompt's current model
+and variant.
 
 A direct chord such as `ctrl+shift+r` is not the default because many terminals
 report it as plain `ctrl+r`, which renames the session in OpenCode. A leader

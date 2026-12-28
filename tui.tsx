@@ -8,6 +8,10 @@ const RECENT_MESSAGES = 10
 const PROMPTS_UNTIL_STALE = 3
 const TIMEOUT_MS = 45_000
 const DEFAULT_KEYBIND = "<leader>v"
+// The server loads its base configuration and model catalog lazily. The first
+// generate.text call can briefly fail with ModelNotFoundError until that boot
+// finishes, so retry that error with backoff before surfacing it.
+const MODEL_NOT_FOUND_RETRY_MS = [200, 400, 800, 1600, 3200] as const
 
 type ModelChoice = {
   providerID: string
@@ -32,12 +36,16 @@ function readConfiguredModel(options: Readonly<Record<string, any>>): {
 } {
   const providerID = typeof options.providerID === "string" ? options.providerID.trim() : ""
   const modelID = typeof options.modelID === "string" ? options.modelID.trim() : ""
+  const variant = typeof options.variant === "string" ? options.variant.trim() : ""
 
   if (Boolean(providerID) !== Boolean(modelID)) {
     return { error: "Set both providerID and modelID, or neither" }
   }
-  if (!providerID) return {}
-  return { model: { providerID, modelID } }
+  if (!providerID) {
+    if (variant) return { error: "Set providerID and modelID to use variant" }
+    return {}
+  }
+  return { model: { providerID, modelID, ...(variant ? { variant } : {}) } }
 }
 
 function readKeybind(options: Readonly<Record<string, any>>): string {
@@ -61,16 +69,45 @@ function messageText(message: any): string | null {
   return null
 }
 
+function modelFromRef(ref: any): ModelChoice | undefined {
+  const providerID = ref?.providerID
+  const modelID = ref?.id
+  if (typeof providerID !== "string" || typeof modelID !== "string") return undefined
+  const variant = typeof ref?.variant === "string" && ref.variant.trim() ? ref.variant.trim() : undefined
+  return { providerID, modelID, ...(variant ? { variant } : {}) }
+}
+
 function inferSessionModel(messages: any[]): ModelChoice | undefined {
   for (const message of [...messages].reverse()) {
     if (message?.type !== "assistant") continue
-    const providerID = message?.model?.providerID
-    const modelID = message?.model?.id
-    if (typeof providerID === "string" && typeof modelID === "string") {
-      return { providerID, modelID, variant: message?.model?.variant }
-    }
+    const model = modelFromRef(message?.model)
+    if (model) return model
   }
   return undefined
+}
+
+function isModelNotFoundError(error: unknown): boolean {
+  if (typeof error !== "object" || error === null) return false
+  const record = error as Record<string, unknown>
+  if (record._tag === "ModelNotFoundError" || record.name === "ModelNotFoundError") return true
+  return typeof record.message === "string" && record.message.startsWith("Model not found:")
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms))
+}
+
+async function generateTextWithRetry<T>(run: () => Promise<T>, canRetry: () => boolean): Promise<T> {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return await run()
+    } catch (error) {
+      if (!isModelNotFoundError(error) || attempt >= MODEL_NOT_FOUND_RETRY_MS.length || !canRetry()) {
+        throw error
+      }
+      await sleep(MODEL_NOT_FOUND_RETRY_MS[attempt])
+    }
+  }
 }
 
 function errorMessage(error: unknown): string {
@@ -184,6 +221,17 @@ export default Plugin.define({
     const promptCounts = new Map<string, number>()
     const lastStatus = new Map<string, string>()
 
+    const catalogModelFor = (choice: ModelChoice) => {
+      const models = context.data.location.model.list(context.location)
+      if (!models || models.length === 0) return { known: false, id: choice.modelID, model: undefined }
+      const match = models.find(
+        (entry) =>
+          entry.providerID === choice.providerID &&
+          (entry.id === choice.modelID || entry.modelID === choice.modelID),
+      )
+      return { known: true, id: match?.id ?? choice.modelID, model: match }
+    }
+
     const recapFor = (sessionID: string) => signalFor(recaps, sessionID, null)
     const loadingFor = (sessionID: string) => signalFor(loadings, sessionID, false)
 
@@ -220,24 +268,37 @@ export default Plugin.define({
         }
 
         const selected = context.ui.model.current()
+        const selectedModel: ModelChoice | undefined = selected
+          ? {
+              providerID: selected.providerID,
+              modelID: selected.modelID,
+              ...(selected.variant ? { variant: selected.variant } : {}),
+            }
+          : undefined
         const model =
           configured.model ??
-          (selected
-            ? { providerID: selected.providerID, modelID: selected.modelID, variant: selected.variant }
-            : undefined) ??
+          selectedModel ??
+          modelFromRef(context.data.session.get(sessionID)?.model) ??
           inferSessionModel(messages)
 
         if (!model) throw new Error("No model selected")
 
+        const catalogModel = catalogModelFor(model)
+        const canRetryModelNotFound = () => !catalogModel.known || catalogModel.model !== undefined
+        const prompt = buildPrompt(transcript, recapFor(sessionID)[0]())
         const result = await withTimeout(
-          context.client.generate.text({
-            prompt: buildPrompt(transcript, recapFor(sessionID)[0]()),
-            model: {
-              providerID: model.providerID,
-              id: model.modelID,
-              ...(model.variant ? { variant: model.variant } : {}),
-            },
-          }),
+          generateTextWithRetry(
+            () =>
+              context.client.generate.text({
+                prompt,
+                model: {
+                  providerID: model.providerID,
+                  id: catalogModel.id,
+                  ...(model.variant ? { variant: model.variant } : {}),
+                },
+              }),
+            canRetryModelNotFound,
+          ),
           TIMEOUT_MS,
         )
 
