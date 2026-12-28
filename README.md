@@ -31,7 +31,7 @@ opencode plugin add github:jimmerioles/opencode-recap
 Pin the release tag:
 
 ```sh
-opencode plugin add github:jimmerioles/opencode-recap#v0.1.0
+opencode plugin add github:jimmerioles/opencode-recap#v0.1.2
 ```
 
 From npm, once published:
